@@ -103,6 +103,10 @@ class Processor(BaseMultiModalProcessor):
 
 @MULTIMODAL_REGISTRY.register_processor(Processor, info=Info, dummy_inputs=Dummy)
 class Qwen3ASRForConditionalGeneration(nn.Module, SupportsMultiModal):
+    # Use the processor's batched("audio") fields exactly once. The vLLM 0.11.1
+    # legacy path stacks each already-batched item into [batch, 1, mel, time].
+    merge_by_field_config = True
+
     @classmethod
     def get_placeholder_str(cls, modality, i):
         if not modality.startswith("audio"):
@@ -131,6 +135,11 @@ class Qwen3ASRForConditionalGeneration(nn.Module, SupportsMultiModal):
             return []
         embeddings = []
         for mel in features:
+            if mel.ndim != 2 or mel.size(0) != self.audio_tower.num_mel_bins:
+                raise ValueError(
+                    "Expected one Qwen3-ASR mel spectrogram per item with shape "
+                    f"[{self.audio_tower.num_mel_bins}, frames], got {tuple(mel.shape)}"
+                )
             # SDPA cannot read FlashAttention's cu_seqlens. Process each attention
             # window independently to keep its attention mask identical.
             pieces = []
