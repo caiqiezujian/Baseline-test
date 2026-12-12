@@ -1,0 +1,19 @@
+{
+  "model_id": "nvidia/canary-1b-v2",
+  "model_path": "canary-1b-v2.nemo",
+  "device": "cuda:0",
+  "language": "en",
+  "pnc": "yes",
+  "chunk_ms": 960,
+  "right_ms": 480,
+  "left_ms": 9600,
+  "window_ms": 28800,
+  "decoding": {
+    "streaming_policy": "alignatt",
+    "alignatt_thr": 8,
+    "waitk_lagging": 2,
+    "exclude_sink_frames": 8,
+    "xatt_scores_layer": -2,
+    "hallucinations_detector": true
+  }
+}

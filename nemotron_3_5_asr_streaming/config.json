@@ -1,0 +1,8 @@
+{
+  "model_id": "nvidia/nemotron-3.5-asr-streaming-0.6b",
+  "model_path": "nemotron-3.5-asr-streaming-0.6b.nemo",
+  "device": "cuda:0",
+  "language": "en-US",
+  "att_context_size": [56, 6],
+  "strip_lang_tags": true
+}

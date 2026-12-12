@@ -1,0 +1,8 @@
+{
+  "model_id": "funasr/paraformer-zh-streaming",
+  "model_path": "paraformer-zh-streaming",
+  "device": "cuda:0",
+  "chunk_size": [0, 10, 5],
+  "encoder_chunk_look_back": 4,
+  "decoder_chunk_look_back": 1
+}

@@ -1,0 +1,14 @@
+{
+  "model_id": "Qwen/Qwen3-ASR-1.7B",
+  "model_path": "Qwen3-ASR-1.7B",
+  "language": "English",
+  "context": "",
+  "step_ms": 1000,
+  "window_ms": 60000,
+  "unfixed_chunk_num": 2,
+  "unfixed_token_num": 5,
+  "max_model_len": 4352,
+  "max_new_tokens": 512,
+  "enable_prefix_caching": true,
+  "mm_processor_cache_gb": 1.0
+}

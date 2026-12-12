@@ -1,0 +1,11 @@
+{
+  "model_id": "openai/whisper-large-v3",
+  "model_path": "whisper-large-v3",
+  "language": "en",
+  "step_ms": 1000,
+  "window_ms": 28000,
+  "max_model_len": 448,
+  "max_new_tokens": 440,
+  "enable_prefix_caching": false,
+  "mm_processor_cache_gb": 0.0
+}
