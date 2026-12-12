@@ -12,3 +12,6 @@ checkpoints/
 *.onnx
 *.wav
 *.flac
+*.jsonl
+results/
+.asr-*/

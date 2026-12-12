@@ -1,6 +1,42 @@
 # 七个流式 ASR 推理入口
 
-每个目录的 `config.json` 保存模型来源、本地路径和解码参数，`inference.py` 实现推理。当前只处理原语种转写。数据文件、HTTP 协议、结果落盘和评测格式留待后续确定。
+每个模型目录的 `config.json` 保存本地路径和解码参数，`inference.py` 实现流式推理，`run_folder.py` 负责在一个测试集上运行该模型。每次运行生成一个 JSONL 文件，内容为原语种转写。
+
+## 从音频文件夹生成 JSONL
+
+先按下文配置服务器上的本地模型或 Riva 服务。在仓库根目录运行以下命令，Qwen3-ASR 会递归读取 `/data/test_en` 下的录音，写入 `results/test_en.qwen3_asr.jsonl`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python qwen3_asr/run_folder.py --input-dir /data/test_en
+```
+
+可用 `--output` 指定输出文件，父目录会自动创建。每个模型也可以通过仓库根目录的 [infer_folder.py](infer_folder.py) 运行，适合在服务器脚本里用变量切换模型。下面两条命令等价，任选一条即可。
+
+```bash
+python whisper_large_v3/run_folder.py --input-dir /data/test_en --output /results/test_en/whisper.jsonl
+python infer_folder.py --model whisper_large_v3 --input-dir /data/test_en --output /results/test_en/whisper.jsonl
+```
+
+每条音频占一行，UTF-8 编码，只有 `audio` 和该模型的转写字段。以 Qwen3-ASR 为例，每条记录的结构如下。
+
+```json
+{"audio":"/data/test_en/session_01/001.wav","transcript_qwen3_asr":"Welcome to the meeting."}
+```
+
+| 模型脚本 | JSONL 转写字段 |
+| --- | --- |
+| [qwen3_asr/run_folder.py](qwen3_asr/run_folder.py) | `transcript_qwen3_asr` |
+| [voxtral_realtime/run_folder.py](voxtral_realtime/run_folder.py) | `transcript_voxtral_realtime` |
+| [nemotron_3_5_asr_streaming/run_folder.py](nemotron_3_5_asr_streaming/run_folder.py) | `transcript_nemotron_3_5_asr_streaming` |
+| [parakeet_rnnt_multilingual/run_folder.py](parakeet_rnnt_multilingual/run_folder.py) | `transcript_parakeet_rnnt_multilingual` |
+| [canary_1b_v2/run_folder.py](canary_1b_v2/run_folder.py) | `transcript_canary_1b_v2` |
+| [paraformer_zh_streaming/run_folder.py](paraformer_zh_streaming/run_folder.py) | `transcript_paraformer_zh_streaming` |
+| [whisper_large_v3/run_folder.py](whisper_large_v3/run_folder.py) | `transcript_whisper_large_v3` |
+
+- 默认输出为当前工作目录下的 `results/<输入目录名>.<模型目录名>.jsonl`。若多个测试集的目录都叫 `audio`，请用 `--output` 区分它们。
+- `audio` 保存录音的绝对路径。文件按路径排序，扩展名不区分大小写，非音频文件会被跳过。支持 WAV、FLAC、MP3、M4A、OGG、Opus 等，完整扩展名见 [AUDIO_EXTENSIONS](infer_folder.py)。
+- 16 kHz 的单声道和双声道 PCM16 WAV 由 Python 直接读取，双声道取左右声道平均值。其他格式需要在 `PATH` 中提供 `ffmpeg`，脚本会在内存中转换为 16 kHz 单声道。每次传入最多 100 ms 的 PCM，各模型按自己的配置分块，不等待真实播放时长。
+- 模型只加载一次，每条录音独立启动流。只保存 `final=True` 时的完整 `text`，保留模型返回的空字符串。进度写到标准错误流。全部成功后才替换同名输出，遇到损坏音频或推理失败会报出文件路径并退出，保留上一次的结果。
 
 ## 运行环境
 
@@ -44,4 +80,4 @@ for update in engine.stream(audio_chunks):
 
 ## 离线测试
 
-在本目录运行 `python -m pytest -q tests`。测试只依赖 NumPy、packaging 和 pytest，覆盖分块、状态重置、尾音、文本修订和版本检查。测试不需要 GPU、模型权重或 Riva 服务。
+在本目录运行 `python -m pytest -q tests`。测试依赖 NumPy、packaging 和 pytest，覆盖分块、状态重置、尾音、文本修订、版本检查、七个脚本入口和 JSONL 字段。未安装 FFmpeg 时跳过音频转换测试。测试使用合成音频和模拟推理结果，不需要 GPU、模型权重或 Riva 服务。
