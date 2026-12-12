@@ -118,6 +118,9 @@ def transcribe_batch(engine, paths):
                     raise RuntimeError(f"Unexpected stream index {index}")
                 if texts[index] is not None:
                     raise RuntimeError(f"{paths[index]}: update after final transcript")
+                if update.warning:
+                    print(f"[WARNING] audio={paths[index]} batch_index={index} {update.warning}",
+                          file=sys.stderr, flush=True)
                 if update.final:
                     if not isinstance(update.text, str):
                         raise RuntimeError(f"{paths[index]}: invalid final transcript")

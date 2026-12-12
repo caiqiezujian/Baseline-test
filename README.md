@@ -29,6 +29,21 @@ python infer_folder.py --model qwen3_asr --input-dir /data/test_en --batch-size 
 
 同一张卡上可先用相同的小测试集对比 1、2 和 4，观察峰值显存、总耗时和逐条转写。批量大小只表示处理上限，实际并行量受音频时长、状态、显存与后端调度影响。离线吞吐和实时流延迟应分开报告。
 
+## vLLM 生成达到长度上限时
+
+Qwen3-ASR 和 Whisper Large-v3 共用以下规则。默认单次生成上限分别为 512 和 440 个 token。vLLM 返回 `finish_reason=length` 时，脚本只丢弃该条录音本轮生成的文本，不重试、不扩大预算。音频继续累积，其他录音照常推进。Qwen 的下一轮前缀仍由上次成功生成的内容回退得到，Whisper 只对成功的结果计算一致前缀。
+
+窗口或录音结束时，脚本保留该窗口最后一次正常转写。整个窗口都被截断时，该窗口不追加文字。整条录音从未成功解码时，仍写一行 JSONL，转写字段为 `""`。**末轮截断可能使窗口末尾的语音缺失。** 其他错误（如 `abort`、返回条数异常或音频损坏）仍会中止运行。
+
+文件夹推理将每次截断的警告写到标准错误流，包含录音路径、原始批内索引（从 0 开始）、累计音频秒数、当前窗口秒数、输入和生成的 token 数及配置上限。日志和 JSONL 都不保存被丢弃的文本。可用下面的命令保存日志并筛选受影响的录音。
+
+```bash
+mkdir -p results
+python qwen3_asr/run_folder.py --input-dir /data/test_en --batch-size 32 \
+    --output results/qwen.jsonl 2> results/qwen.log
+grep 'finish_reason=length' results/qwen.log
+```
+
 ## 从音频文件夹生成 JSONL
 
 先按下文配置服务器上的本地模型或 Riva 服务。在仓库根目录运行以下命令，Qwen3-ASR 会递归读取 `/data/test_en` 下的录音，写入 `results/test_en.qwen3_asr.jsonl`。
@@ -101,7 +116,7 @@ for update in engine.stream(audio_chunks):
     print(update.text)
 ```
 
-`audio_chunks` 由调用方提供。每次调用 `stream` 都创建新的会话状态。当前 `text` 是累计假设，不能逐条拼接。`confirmed` 是后端或策略提供的前缀信息，未提供时为 `None`。Whisper 两轮一致前缀仍可能被后续解码修订。`final` 标记本次流结束，Riva 没确认的尾部仍留在临时文本中。
+`audio_chunks` 由调用方提供。每次调用 `stream` 都创建新的会话状态。当前 `text` 是累计假设，不能逐条拼接。`confirmed` 是后端或策略提供的前缀信息，未提供时为 `None`。Whisper 两轮一致前缀仍可能被后续解码修订。`final` 标记本次流结束，Riva 没确认的尾部仍留在临时文本中。`warning` 提供本轮截断信息，正常时为 `None`。如果音频恰好在整步结束，警告出现在最后一次解码的更新中，随后的空块只发出结束标记。
 
 分块器无主动休眠，真实时间回放由调用方控制。各模型保留自己的内部步长，配置的右上下文和延迟 token 数不等于端到端实测延迟。Qwen、Canary 和 Whisper 的长录音采用独立固定窗口，边界可能切断词语。目前未加入跨窗口重叠、VAD、外部纠错或翻译。
 

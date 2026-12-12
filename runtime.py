@@ -25,6 +25,7 @@ class Update:
     text: str
     confirmed: str | None = None
     final: bool = False
+    warning: str | None = None
 
 
 def read_config(name, *, batch_size=None):

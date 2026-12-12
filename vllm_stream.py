@@ -8,32 +8,43 @@ import numpy as np
 from runtime import RATE, Update, blocks, join_text
 
 
+@dataclass(frozen=True)
+class _LengthLimit:
+    """Keep diagnostics only. A truncated string must never enter a later prompt."""
+
+    prompt_tokens: int | None
+    generated_tokens: int | None
+
+
 @dataclass
 class _Window:
     """One recording's PCM window, transcript history and model-specific state."""
 
     audio: np.ndarray
     used: int = 0
+    received: int = 0
     history: str = ""
     hypothesis: str = ""
+    stable: str | None = None
     state: dict = field(default_factory=dict)
 
     def append(self, pcm):
         self.audio[self.used:self.used + pcm.size] = pcm
         self.used += pcm.size
+        self.received += pcm.size
         return self.audio[:self.used]
 
-    def update(self, eof, stable=None):
-        text = join_text(self.history, self.hypothesis)
+    def update(self, eof, warning=None):
         if eof or self.used == self.audio.size:
             if self.used:
                 self.history = join_text(self.history, self.hypothesis.strip())
             self.used = 0
             self.hypothesis = ""
+            self.stable = None
             self.state.clear()
-            return Update(self.history, self.history, eof)
-        prefix = join_text(self.history, stable) if stable is not None else (self.history or None)
-        return Update(text, prefix)
+            return Update(self.history, self.history, eof, warning=warning)
+        prefix = join_text(self.history, self.stable) if self.stable is not None else (self.history or None)
+        return Update(join_text(self.history, self.hypothesis), prefix, warning=warning)
 
 
 class WindowEngine:
@@ -60,17 +71,23 @@ class WindowEngine:
     def sampling_options(self):
         return {}
 
-    def generate_batch(self, requests):
+    def generate_batch(self, requests) -> list[str | _LengthLimit]:
         results = self.model.generate(requests, self.sampling, use_tqdm=False)
         if len(results) != len(requests):
             raise RuntimeError(f"vLLM returned {len(results)} results for {len(requests)} requests")
-        texts = []
+        outputs = []
         for result in results:
             output, = result.outputs
-            if output.finish_reason != "stop":
-                raise RuntimeError(f"Incomplete generation ({output.finish_reason}). Check token budget.")
-            texts.append(output.text)
-        return texts
+            if output.finish_reason == "stop":
+                outputs.append(output.text)
+            elif output.finish_reason == "length":
+                prompt = getattr(result, "prompt_token_ids", None)
+                generated = getattr(output, "token_ids", None)
+                outputs.append(_LengthLimit(len(prompt) if prompt is not None else None,
+                                            len(generated) if generated is not None else None))
+            else:
+                raise RuntimeError(f"Incomplete generation ({output.finish_reason}).")
+        return outputs
 
     def stream(self, chunks):
         for _, update in self.stream_batch([chunks]):
@@ -98,5 +115,16 @@ class WindowEngine:
                 break
             outputs = self.generate_batch(requests)
             for (i, window, eof), output in zip(pending, outputs):
-                window.hypothesis, stable = self.read_output(output, window.state)
-                yield i, window.update(eof, stable)
+                warning = None
+                if isinstance(output, _LengthLimit):
+                    # Audio time still advances. Keep the last successful hypothesis,
+                    # Qwen rollback source and Whisper agreement state for this row.
+                    warning = (
+                        f"finish_reason=length action=discard received_s={window.received / RATE:.3f} "
+                        f"window_s={window.used / RATE:.3f} prompt_tokens={output.prompt_tokens} "
+                        f"generated_tokens={output.generated_tokens} max_new_tokens={self.cfg['max_new_tokens']} "
+                        f"max_model_len={self.cfg['max_model_len']}"
+                    )
+                else:
+                    window.hypothesis, window.stable = self.read_output(output, window.state)
+                yield i, window.update(eof, warning)
