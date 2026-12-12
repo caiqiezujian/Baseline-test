@@ -1,5 +1,6 @@
 {
   "model_id": "nvidia/parakeet-1-1b-rnnt-multilingual",
+  "batch_size": 1,
   "riva_uri": "127.0.0.1:50051",
   "riva_model": "",
   "language": "multi",

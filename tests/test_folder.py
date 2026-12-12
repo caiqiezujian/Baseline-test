@@ -38,9 +38,9 @@ def test_model_entrypoints(tmp_path, monkeypatch, model):
         text = transcript if parts[-1][-1] else ""
         yield runtime.Update(text, confirmed="", final=True)
 
-    def load(name):
+    def load(name, *, batch_size=None):
         loads.append(name)
-        return SimpleNamespace(stream=stream)
+        return SimpleNamespace(stream=stream, batch_size=1)
 
     monkeypatch.setattr(runtime, "load", load)
     script = runtime.ROOT / model / "run_folder.py"
@@ -70,7 +70,7 @@ def test_shared_cli_and_custom_output(tmp_path, monkeypatch):
         assert list(chunks) == []
         yield runtime.Update("done", final=True)
 
-    monkeypatch.setattr(runtime, "load", lambda name: SimpleNamespace(stream=stream))
+    monkeypatch.setattr(runtime, "load", lambda name, **kw: SimpleNamespace(stream=stream, batch_size=1))
     monkeypatch.setattr(sys, "argv", ["infer_folder.py", "--model", "whisper_large_v3",
                                      "--input-dir", str(root), "--output", str(output)])
     infer_folder.main()
@@ -120,7 +120,7 @@ def test_bad_recording_preserves_previous_run(tmp_path, monkeypatch, failure):
         if failure == "duplicate":
             yield runtime.Update("duplicate", final=True)
 
-    monkeypatch.setattr(runtime, "load", lambda name: SimpleNamespace(stream=stream))
+    monkeypatch.setattr(runtime, "load", lambda name, **kw: SimpleNamespace(stream=stream, batch_size=1))
     with pytest.raises(RuntimeError, match=r"b\.wav"):
         infer_folder.run_folder("qwen3_asr", root, output)
     assert output.read_bytes() == b"previous run\n"

@@ -1,11 +1,20 @@
 """NeMo streaming AED. Decode the central frames while reserving real right context."""
 from __future__ import annotations
 
-from dataclasses import replace
+from collections import defaultdict
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from runtime import RATE, Update, audio, join_text, restore_nemo
+
+
+@dataclass
+class _Session:
+    computer: object
+    state: object
+    buffer: object
+    seen: int = 0
 
 
 def packets(chunks, step, right, limit):
@@ -71,47 +80,85 @@ class Engine:
         # NeMo's state buffer can be smaller than the Wait-k config's default.
         computer.decoding_cfg.max_generation_length = state.max_generation_length
         buffer = StreamingBatchedAudioBuffer(1, self.samples, dtype=torch.float32, device=self.model.device)
-        return computer, state, buffer
+        return _Session(computer, state, buffer)
 
-    def stream(self, chunks):
+    def _append(self, session, pcm, last):
         import torch
+
+        if not session.seen and pcm.size < self.frame:
+            pcm = np.pad(pcm, (0, self.frame - pcm.size))
+        x = torch.from_numpy(pcm).to(self.model.device).unsqueeze(0)
+        lengths = torch.tensor([pcm.size], device=x.device)
+        final = torch.tensor([last], device=x.device)
+        session.buffer.add_audio_batch_(x, audio_lengths=lengths, is_last_chunk=last, is_last_chunk_batch=final)
+        session.seen += pcm.size
+        session.state.is_last_chunk_batch = final
+        session.state.prev_encoder_shift = (session.seen - session.buffer.samples.shape[1]) // self.frame
+
+    def _decode(self, session, encoded, length, last):
         from nemo.collections.asr.models.aed_multitask_models import lens_to_mask
 
-        history = ""
-        seen = 0
+        central = session.buffer.context_size_batch.subsample(factor=self.frame)
+        visible = length if last else central.left + central.chunk
+        if self.decoding.streaming_policy == "alignatt":
+            # NeMo slices off sink frames on every query, including the
+            # second query of short *non-final* chunks. Leave one visible.
+            frames = encoded.shape[1] if last else (session.buffer.samples.size(1) - self.samples.right) // self.frame
+            session.computer.decoding_cfg.exclude_sink_frames = min(
+                self.decoding.exclude_sink_frames, max(0, frames - 1)
+            )
+        mask = lens_to_mask(visible, encoded.shape[1]).to(encoded.dtype)
+        session.state = session.computer(
+            encoder_output=encoded, encoder_output_len=visible,
+            encoder_input_mask=mask, prev_batched_state=session.state,
+        )
+        end = int(session.state.current_context_lengths[0])
+        if end >= session.state.max_generation_length - 1:
+            raise RuntimeError("Canary decoder buffer full. Reduce window_ms.")
+        ids = session.state.pred_tokens_ids[0, self.ids.shape[1]:end].tolist()
+        return self.model.tokenizer.ids_to_text(ids).strip()
+
+    def stream_batch(self, streams):
+        """Batch equal-sized encoder windows. Keep AED caches and EOS local to each recording."""
+        import torch
+
         limit = self.cfg["window_ms"] * RATE // 1000
-        for pcm, last in packets(chunks, self.samples.chunk, self.samples.right, limit):
-            with torch.inference_mode():
-                if not seen:
-                    computer, state, buffer = self._session()
-                    if pcm.size < self.frame:
-                        pcm = np.pad(pcm, (0, self.frame - pcm.size))
-                x = torch.from_numpy(pcm).to(self.model.device).unsqueeze(0)
-                lengths = torch.tensor([pcm.size], device=x.device)
-                final = torch.tensor([last], device=x.device)
-                buffer.add_audio_batch_(x, audio_lengths=lengths, is_last_chunk=last, is_last_chunk_batch=final)
-                seen += pcm.size
-                ctx = buffer.context_size_batch
-                _, n, encoded, _ = self.model(input_signal=buffer.samples, input_signal_length=ctx.total())
-                central = ctx.subsample(factor=self.frame)
-                visible = n if last else central.left + central.chunk
-                if last and self.decoding.streaming_policy == "alignatt":
-                    # On a very short utterance, excluding eight sink frames can
-                    # otherwise leave the second decoder query an empty attention map.
-                    computer.decoding_cfg.exclude_sink_frames = min(
-                        self.decoding.exclude_sink_frames, max(0, encoded.shape[1] - 1)
+        active = {i: packets(chunks, self.samples.chunk, self.samples.right, limit)
+                  for i, chunks in enumerate(streams)}
+        history = [""] * len(active)
+        sessions = {}
+        while active:
+            groups = defaultdict(list)
+            for i in list(active):
+                packet = next(active[i], None)
+                if packet is None:
+                    del active[i]
+                    yield i, Update(history[i], history[i], True)
+                    continue
+                pcm, last = packet
+                with torch.inference_mode():
+                    if i not in sessions:
+                        sessions[i] = self._session()
+                    self._append(sessions[i], pcm, last)
+                    groups[sessions[i].buffer.samples.shape[1]].append((i, last))
+
+            for group in groups.values():
+                with torch.inference_mode():
+                    buffers = [sessions[i].buffer for i, _ in group]
+                    _, lengths, encoded, _ = self.model(
+                        input_signal=torch.cat([b.samples for b in buffers]),
+                        input_signal_length=torch.cat([b.context_size_batch.total() for b in buffers]),
                     )
-                mask = lens_to_mask(visible, encoded.shape[1]).to(encoded.dtype)
-                state.is_last_chunk_batch = final
-                state.prev_encoder_shift = (seen - buffer.samples.shape[1]) // self.frame
-                state = computer(encoder_output=encoded, encoder_output_len=visible,
-                                 encoder_input_mask=mask, prev_batched_state=state)
-                end = int(state.current_context_lengths[0])
-                if end >= state.max_generation_length - 1:
-                    raise RuntimeError("Canary decoder buffer full. Reduce window_ms.")
-                ids = state.pred_tokens_ids[0, self.ids.shape[1]:end].tolist()
-                current = join_text(history, self.model.tokenizer.ids_to_text(ids).strip())
-                if last:
-                    seen, history = 0, current
-            yield Update(current, current)
-        yield Update(history, history, True)
+                for row, (i, last) in enumerate(group):
+                    with torch.inference_mode():
+                        part = slice(row, row + 1)
+                        text = self._decode(sessions[i], encoded[part], lengths[part], last)
+                        current = join_text(history[i], text)
+                        if last:
+                            history[i] = current
+                            del sessions[i]
+                    yield i, Update(current, current)
+
+    def stream(self, chunks):
+        for _, update in self.stream_batch([chunks]):
+            yield update

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import wave
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import numpy as np
@@ -96,23 +96,41 @@ def ffmpeg_chunks(path):
                 process.kill()
 
 
-def transcribe(engine, path):
-    # Updates contain cumulative hypotheses. A partial or confirmed prefix can omit the tail.
-    text = None
-    with closing(audio_chunks(path)) as chunks:
-        for update in engine.stream(chunks):
-            if text is not None:
-                raise RuntimeError("Received an update after the final transcript")
-            if update.final:
-                text = update.text
-        if not isinstance(text, str):
-            raise RuntimeError("Missing final transcript")
-        if next(chunks, None) is not None:
-            raise RuntimeError("Stream ended before consuming the recording")
-    return text
+def _read_recording(path):
+    try:
+        yield from audio_chunks(path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to read {path}: {exc}") from exc
 
 
-def run_folder(model, input_dir, output=None):
+def transcribe_batch(engine, paths):
+    """Keep one final cumulative hypothesis per recording in input order."""
+    texts = [None] * len(paths)
+    with ExitStack() as stack:
+        streams = [stack.enter_context(closing(_read_recording(path))) for path in paths]
+        if len(paths) == 1:
+            updates = ((0, update) for update in engine.stream(streams[0]))
+        else:
+            updates = engine.stream_batch(streams)
+        with closing(updates):
+            for index, update in updates:
+                if not 0 <= index < len(paths):
+                    raise RuntimeError(f"Unexpected stream index {index}")
+                if texts[index] is not None:
+                    raise RuntimeError(f"{paths[index]}: update after final transcript")
+                if update.final:
+                    if not isinstance(update.text, str):
+                        raise RuntimeError(f"{paths[index]}: invalid final transcript")
+                    texts[index] = update.text
+        for path, chunks, text in zip(paths, streams, texts):
+            if text is None:
+                raise RuntimeError(f"{path}: missing final transcript")
+            if next(chunks, None) is not None:
+                raise RuntimeError(f"{path}: stream ended before consuming the recording")
+    return texts
+
+
+def run_folder(model, input_dir, output=None, *, batch_size=None):
     root = Path(input_dir).expanduser().resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(str(root))
@@ -124,20 +142,26 @@ def run_folder(model, input_dir, output=None):
         raise ValueError(f"Expected a .jsonl output file, got {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    engine = runtime.load(model)
+    engine = runtime.load(model, batch_size=batch_size)
+    size = engine.batch_size
+    print(f"[{model}] batch_size={size}, recordings={len(files)}", file=sys.stderr, flush=True)
     key = f"transcript_{model}"
     # Stage on the same filesystem so a failed run cannot replace an earlier result.
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".asr-") as staging:
         pending = Path(staging) / output.name
         with pending.open("w", encoding="utf-8", newline="\n") as stream:
-            for i, path in enumerate(files, 1):
-                print(f"[{model} {i}/{len(files)}] {path}", file=sys.stderr, flush=True)
+            for start in range(0, len(files), size):
+                paths = files[start:start + size]
+                for i, path in enumerate(paths, start + 1):
+                    print(f"[{model} {i}/{len(files)}] {path}", file=sys.stderr, flush=True)
                 try:
-                    text = transcribe(engine, path)
+                    texts = transcribe_batch(engine, paths)
                 except Exception as exc:
-                    raise RuntimeError(f"Failed to transcribe {path}: {exc}") from exc
-                record = {"audio": str(path), key: text}
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    names = ", ".join(map(str, paths))
+                    raise RuntimeError(f"Failed to transcribe {names}: {exc}") from exc
+                for path, text in zip(paths, texts):
+                    record = {"audio": str(path), key: text}
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         pending.replace(output)
     return output
 
@@ -148,8 +172,9 @@ def main(model=None):
         parser.add_argument("--model", required=True, choices=runtime.MODELS)
     parser.add_argument("--input-dir", required=True, type=Path, help="Test set directory (recursive)")
     parser.add_argument("--output", type=Path, help="Default: results/<directory>.<model>.jsonl")
+    parser.add_argument("--batch-size", type=int, help="Override the model config's batch_size for this run")
     args = parser.parse_args()
-    output = run_folder(model or args.model, args.input_dir, args.output)
+    output = run_folder(model or args.model, args.input_dir, args.output, batch_size=args.batch_size)
     print(f"Saved {output}", file=sys.stderr)
 
 

@@ -1,5 +1,6 @@
 {
   "model_id": "nvidia/nemotron-3.5-asr-streaming-0.6b",
+  "batch_size": 1,
   "model_path": "nemotron-3.5-asr-streaming-0.6b.nemo",
   "device": "cuda:0",
   "language": "en-US",

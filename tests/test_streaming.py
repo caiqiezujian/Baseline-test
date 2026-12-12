@@ -26,7 +26,8 @@ def test_configs_and_imports(monkeypatch, tmp_path):
         assert hasattr(import_module(name + ".inference").Engine, "stream")
         if "model_path" in cfg:
             assert cfg["model_path"].startswith(str(runtime.ROOT / "checkpoints"))
-    monkeypatch.setattr(runtime, "read_config", lambda name: ({}, {"model_path": str(tmp_path / "missing")}))
+    monkeypatch.setattr(runtime, "read_config", lambda name, **kw: (
+        {}, {"model_path": str(tmp_path / "missing"), "batch_size": 1}))
     with pytest.raises(FileNotFoundError):
         runtime.load("qwen3_asr")
 
@@ -75,7 +76,7 @@ def test_qwen_rollback_and_session_reset():
     def generate(request):
         calls.append((request["prompt"], len(request["multi_modal_data"]["audio"][0])))
         return "one"
-    engine.generate = generate
+    engine.generate_batch = lambda requests: [generate(request) for request in requests]
     first = list(engine.stream([np.zeros(49)]))
     assert calls == [("prompt:", 16), ("prompt:", 32), ("prompt:o", 48), ("prompt:oo", 49)]
     assert first[-1].final and first[-1].text == "ooone"
@@ -90,7 +91,7 @@ def test_whisper_agreement_and_window_reset():
     engine.cfg = dict(step_ms=1, window_ms=3)
     engine.prompt = "prompt"
     responses = iter(["I say fifty", "I say fifteen", "I say fifteen.", "Hello."])
-    engine.generate = lambda request: next(responses)
+    engine.generate_batch = lambda requests: [next(responses) for request in requests]
     out = list(engine.stream([np.zeros(14), np.zeros(50)]))
     assert out[1].confirmed == "I say"
     assert out[-1].text == "I say fifteen. Hello."

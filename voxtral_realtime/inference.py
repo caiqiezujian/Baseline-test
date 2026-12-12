@@ -73,25 +73,58 @@ class Engine:
         self.model = Realtime(meta, tensors, self.delay)
 
     def stream(self, chunks):
+        for _, update in self.stream_batch([chunks]):
+            yield update
+
+    def _next_tokens(self, signals, ids, state, keep):
         import torch
 
-        ids = [self.bos] + [self.pad] * (self.left + self.delay)
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        with torch.inference_mode():
+            if state and keep is not None:
+                self.model.keep_rows(state, keep)
+            wave = torch.from_numpy(np.stack(signals)).to(self.device)
+            spectrum = torch.stft(wave, 400, 160, window=self.hann, center=False, return_complex=True)
+            mel = (self.filters @ spectrum.abs().square()).clamp_min(1e-10).log10()
+            mel = (mel.clamp_min(self.log_max - 8) + 4) / 4
+            logits = self.model.logits(mel, ids, state)
+            return logits.argmax(dim=-1).tolist()
+
+    def stream_batch(self, streams):
+        """Run a fixed group in lockstep, shrinking the caches as utterances end."""
+        readers = [frames(chunks, self.left, self.delay) for chunks in streams]
+        active = list(range(len(readers)))
+        ids = [[self.bos] + [self.pad] * (self.left + self.delay) for _ in active]
+        decoders = [codecs.getincrementaldecoder("utf-8")(errors="replace") for _ in active]
+        texts = [""] * len(active)
         state = {}
-        text = ""
-        for signal, draining in frames(chunks, self.left, self.delay):
-            with torch.inference_mode():
-                wave = torch.from_numpy(signal).to(self.device)
-                spectrum = torch.stft(wave, 400, 160, window=self.hann, center=False, return_complex=True)
-                mel = (self.filters @ spectrum.abs().square()).clamp_min(1e-10).log10()
-                mel = (mel.clamp_min(self.log_max - 8) + 4) / 4
-                token = self.model.logits(mel, ids, state).argmax().item()
-            if token == self.eos:
-                if draining:
-                    break
-                raise RuntimeError("Voxtral generated EOS before the input ended")
-            ids = [token]
-            text += decoder.decode(self.vocab.get(token, b""))
-            yield Update(text, text)
-        text += decoder.decode(b"", final=True)
-        yield Update(text, text, True)
+        while active:
+            keep, signals, draining = [], [], []
+            for row, i in enumerate(active):
+                packet = next(readers[i], None)
+                if packet is None:
+                    texts[i] += decoders[i].decode(b"", final=True)
+                    yield i, Update(texts[i], texts[i], True)
+                    continue
+                signal, eof = packet
+                keep.append(row)
+                signals.append(signal)
+                draining.append(eof)
+            if not keep:
+                return
+
+            if len(keep) < len(active):
+                active = [active[row] for row in keep]
+            else:
+                keep = None
+            tokens = self._next_tokens(signals, [ids[i] for i in active], state, keep)
+            if len(tokens) != len(active):
+                raise RuntimeError("Voxtral returned an unexpected batch size")
+            for i, token, eof in zip(active, tokens, draining):
+                if token == self.eos:
+                    if not eof:
+                        raise RuntimeError(f"Voxtral generated EOS before input {i} ended")
+                    readers[i].close()
+                    continue
+                ids[i] = [token]
+                texts[i] += decoders[i].decode(self.vocab.get(token, b""))
+                yield i, Update(texts[i], texts[i])

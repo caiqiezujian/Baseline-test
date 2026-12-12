@@ -35,6 +35,10 @@ class Engine(WindowEngine):
         meta = json.loads(path.read_text(encoding="utf-8"))
         if (meta.get("model_type"), meta.get("num_mel_bins"), meta.get("decoder_layers")) != ("whisper", 128, 32):
             raise ValueError(f"Expected Whisper large-v3, check {path}")
+        # vLLM 0.11.1 disables chunked encoder input for Whisper. Its automatic
+        # batch budget can be capped at max_num_seqs * 448, below one full
+        # 1500-position audio input. Keep decoder positions separate.
+        options.setdefault("max_num_batched_tokens", meta.get("max_source_positions", 1500))
 
     def sampling_options(self):
         code = self.cfg["language"]
@@ -43,11 +47,14 @@ class Engine(WindowEngine):
             raise ValueError(f"Invalid Whisper prompt: {self.prompt}")
         return {"skip_special_tokens": True}
 
-    def decode(self, waveform, state):
-        text = self.generate({
+    def build_request(self, waveform, state):
+        return {
             "encoder_prompt": {"prompt": "", "multi_modal_data": {"audio": (waveform, RATE)}},
             "decoder_prompt": self.prompt,
-        }).strip()
+        }
+
+    def read_output(self, output, state):
+        text = output.strip()
         stable = agree(state.get("previous", ""), text)
         state["previous"] = text
         return text, stable

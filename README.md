@@ -2,6 +2,33 @@
 
 每个模型目录的 `config.json` 保存本地路径和解码参数，`inference.py` 实现流式推理，`run_folder.py` 负责在一个测试集上运行该模型。每次运行生成一个 JSONL 文件，内容为原语种转写。
 
+## 每个模型独立设置 batch_size
+
+七个模型的 `config.json` 都有 `"batch_size": 1`。这是一次共同处理的录音数量上限，要求为正整数。默认值 1 保留逐条运行。将 [qwen3_asr/config.json](qwen3_asr/config.json) 的这一行改成 `"batch_size": 4,`，就能让 Qwen3-ASR 在同一进程中每组处理最多四条录音。其他模型的设置保持不变。
+
+下面第一条命令使用配置文件。第二条命令临时指定 2，不写回配置。
+
+```bash
+python qwen3_asr/run_folder.py --input-dir /data/test_en --output results/qwen.jsonl
+python infer_folder.py --model qwen3_asr --input-dir /data/test_en --batch-size 2 --output results/qwen-b2.jsonl
+```
+
+| 模型配置 | 每个批次如何运行 |
+| --- | --- |
+| [Qwen3-ASR](qwen3_asr/config.json) | 每轮把不同录音当前已收到的音频及各自的回退前缀一起传给 vLLM。音频塔分条、分窗处理，文本生成由 vLLM 合批。 |
+| [Whisper Large-v3](whisper_large_v3/config.json) | 同一轮的请求一起提交给 vLLM。编码器保留单条音频的完整预算，解码器可以并行处理多条序列。 |
+| [Voxtral Realtime](voxtral_realtime/config.json) | 同帧合批计算频谱、卷积、音频编码和文本解码。某条结束时移除对应缓存行。 |
+| [Nemotron 3.5 ASR](nemotron_3_5_asr_streaming/config.json) | 相同形状和相同首尾状态的特征一起执行 NeMo 流式步骤，每条保留自己的编码器缓存及 RNN-T 假设。 |
+| [Canary-1B-v2](canary_1b_v2/config.json) | 等长窗口在声学编码器合批。每条分别维护 AlignAtt 或 Wait-k 解码状态。 |
+| [Paraformer](paraformer_zh_streaming/config.json) | 多路模式在 SANM 编码器合并等长特征和相应缓存。在线前端、CIF 预测和贪心解码按录音隔离。单路和多路均关闭前端随机扰动（`dither=0`），结束时统一处理跨块子词和数字。 |
+| [Parakeet](parakeet_rnnt_multilingual/config.json) | 设置并发 gRPC 识别流的上限，每条录音占一条流。服务端是否合批由 NIM 部署决定。 |
+
+文件按路径排序后分组。每条流只读当前推理步骤所需的音频，短录音结束后不再参与计算。当前组全部完成后再开始下一组，尾批可小于 `batch_size`。输出按文件顺序写入，字段与单路一致。批量大小不改变时间步长、语言提示或窗口长度。固定语种的模型仍需核对 `language` 是否适合测试集。
+
+对两个 vLLM 模型，`max_num_seqs` 自动取该模型本次的 `batch_size`，每个请求只包含一条录音。`gpu_memory_utilization` 仍由 [runtime.json](runtime.json) 共用。Whisper 的 448 个解码位置与 1500 个音频编码位置分别计数，显式设置的批次 token 预算可能触发 vLLM 的 `max_num_seqs * max_model_len` 提醒。详见 [vLLM 0.11.1 批次默认值](https://github.com/vllm-project/vllm/blob/v0.11.1/vllm/engine/arg_utils.py#L2012-L2026)和[编码器预算检查](https://github.com/vllm-project/vllm/blob/v0.11.1/vllm/v1/core/encoder_cache_manager.py#L323-L340)。
+
+同一张卡上可先用相同的小测试集对比 1、2 和 4，观察峰值显存、总耗时和逐条转写。批量大小只表示处理上限，实际并行量受音频时长、状态、显存与后端调度影响。离线吞吐和实时流延迟应分开报告。
+
 ## 从音频文件夹生成 JSONL
 
 先按下文配置服务器上的本地模型或 Riva 服务。在仓库根目录运行以下命令，Qwen3-ASR 会递归读取 `/data/test_en` 下的录音，写入 `results/test_en.qwen3_asr.jsonl`。
@@ -42,7 +69,7 @@ python infer_folder.py --model whisper_large_v3 --input-dir /data/test_en --outp
 
 [公共配置](runtime.json) 对齐 OmniCommit Fourth 的 `Flex_web` 流式推理环境。目标版本为 vLLM `0.11.1+cu129`、Transformers `4.57.1`、tokenizers `0.22.1`、PyTorch `2.9.0+cu129`。加载时接受只报告公共版本号的轮子，拒绝不一致的显式构建标记。项目不会安装或升级依赖。
 
-统一版本用于复现实验环境。只有 Qwen3-ASR 和 Whisper 调用 vLLM。其余模型使用自己的推理接口，具体见下表。建议每个进程只加载一个模型，串行处理不同录音。GPU 由服务器的 `CUDA_VISIBLE_DEVICES` 指定，配置中的 `cuda:0` 指第一个可见设备。
+统一版本用于复现实验环境。只有 Qwen3-ASR 和 Whisper 调用 vLLM。其余模型使用自己的推理接口，具体见下表。建议每个进程只加载一个模型。GPU 由服务器的 `CUDA_VISIBLE_DEVICES` 指定，配置中的 `cuda:0` 指第一个可见设备。
 
 ## 本地资产和配置
 
@@ -50,7 +77,7 @@ python infer_folder.py --model whisper_large_v3 --input-dir /data/test_en --outp
 
 | 配置 | 本地资产 | 推理方式与初始参数 |
 | --- | --- | --- |
-| [Qwen3-ASR](qwen3_asr/config.json) | [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B/tree/main) 完整 HF 目录 | 单卡、单序列。每秒用已收到的音频重解码，前 2 块不加前缀，此后回退 5 个文本 token。60 秒重置音频窗口。指定语言用 `English`、`Chinese` 等，`null` 表示自动识别。 |
+| [Qwen3-ASR](qwen3_asr/config.json) | [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B/tree/main) 完整 HF 目录 | 单卡。每秒用已收到的音频重解码，前 2 块不加前缀，此后回退 5 个文本 token。60 秒重置音频窗口。指定语言用 `English`、`Chinese` 等，`null` 表示自动识别。 |
 | [Voxtral Realtime](voxtral_realtime/config.json) | [2602 的 HF 文件](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602/tree/main) 中的 `model.safetensors`、`config.json`、`processor_config.json`、`tekken.json` | 本地 PyTorch 实现因果卷积、编码器和解码器各自的 KV 缓存以及延迟条件。预填充后每 80 ms 生成一个 token，默认延迟 6 个 token。只读取 HF 命名的张量。 |
 | [Nemotron 3.5 ASR](nemotron_3_5_asr_streaming/config.json) | [nemotron-3.5-asr-streaming-0.6b.nemo](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | NeMo 的 cache-aware RNN-T。默认 `[56,6]`，右侧可选 0、1、3、6、13。语言可选 `en-US`、`zh-CN`、`auto` 等。 |
 | [Parakeet RNNT Multilingual](parakeet_rnnt_multilingual/config.json) | [NVIDIA 1.1B 多语 NIM](https://docs.nvidia.com/nim/speech/latest/asr/deploy-asr-models/parakeet-rnnt.html) | 连接 `127.0.0.1:50051`。默认 `multi` 自动辨语，80 ms 发包。空 `riva_model` 使用该端点默认模型，端点必须已部署目标版本。临时结果会覆盖上一条临时结果。 |
@@ -60,7 +87,7 @@ python infer_folder.py --model whisper_large_v3 --input-dir /data/test_en --outp
 
 两项适配需要在服务器优先核验。[Qwen 官方插件](https://github.com/QwenLM/Qwen3-ASR/blob/main/pyproject.toml) 依赖 vLLM 0.14.0。本目录通过 [进程内注册](qwen3_asr/vllm_011.py) 组合 4.57.1 的同构音频编码器和 0.11.1 的稠密 Qwen3 解码器，加载 Qwen3-ASR 自己的权重。初始化前会设置 `VLLM_ENABLE_V1_MULTIPROCESSING=0`。[Voxtral Realtime 的参考实现](https://huggingface.co/docs/transformers/v5.13.0/model_doc/voxtral_realtime) 使用更新的模型类，本目录的 [PyTorch 推理代码](voxtral_realtime/torch_model.py) 直接读取同一格式的权重。两者目前均未用目标 GPU 和正式权重验收。
 
-其他 SDK 仅在加载相应模型时导入。接口核对版本为 `nemo_toolkit 3.0.0`、`funasr 1.4.29` 和 `nvidia-riva-client 2.29.0`。NeMo 这版流式工具含 Python 3.11 语法。服务器已有依赖的兼容性仍需实测。
+其他 SDK 仅在加载相应模型时导入。接口核对版本为 `nemo_toolkit 3.0.0`、`funasr 1.4.29` 和 `nvidia-riva-client 2.29.0`。NeMo 这版流式工具含 Python 3.11 语法。Riva 2.29.0 的生成代码在导入时还会检查 `grpcio>=1.81.0` 和 `protobuf>=6.33.5`。服务器已有依赖的兼容性仍需实测。
 
 ## 进程内调用
 
@@ -80,4 +107,4 @@ for update in engine.stream(audio_chunks):
 
 ## 离线测试
 
-在本目录运行 `python -m pytest -q tests`。测试依赖 NumPy、packaging 和 pytest，覆盖分块、状态重置、尾音、文本修订、版本检查、七个脚本入口和 JSONL 字段。未安装 FFmpeg 时跳过音频转换测试。测试使用合成音频和模拟推理结果，不需要 GPU、模型权重或 Riva 服务。
+在本目录运行 `python -m pytest -q tests`。基础测试依赖 NumPy、packaging 和 pytest，覆盖分块、状态重置、尾音、文本修订、版本检查、批量配置覆盖、输出顺序和 JSONL 字段。缺少 PyTorch、vLLM 或 FFmpeg 时会跳过相应测试。测试使用合成音频、小型随机权重和模拟服务，不需要正式模型权重。批量运行尚需在目标 GPU 和实际服务上验收。

@@ -1,5 +1,6 @@
 {
   "model_id": "nvidia/canary-1b-v2",
+  "batch_size": 1,
   "model_path": "canary-1b-v2.nemo",
   "device": "cuda:0",
   "language": "en",

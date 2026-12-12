@@ -1,9 +1,39 @@
 """Shared greedy vLLM inference for Qwen3-ASR and Whisper."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import numpy as np
 
 from runtime import RATE, Update, blocks, join_text
+
+
+@dataclass
+class _Window:
+    """One recording's PCM window, transcript history and model-specific state."""
+
+    audio: np.ndarray
+    used: int = 0
+    history: str = ""
+    hypothesis: str = ""
+    state: dict = field(default_factory=dict)
+
+    def append(self, pcm):
+        self.audio[self.used:self.used + pcm.size] = pcm
+        self.used += pcm.size
+        return self.audio[:self.used]
+
+    def update(self, eof, stable=None):
+        text = join_text(self.history, self.hypothesis)
+        if eof or self.used == self.audio.size:
+            if self.used:
+                self.history = join_text(self.history, self.hypothesis.strip())
+            self.used = 0
+            self.hypothesis = ""
+            self.state.clear()
+            return Update(self.history, self.history, eof)
+        prefix = join_text(self.history, stable) if stable is not None else (self.history or None)
+        return Update(text, prefix)
 
 
 class WindowEngine:
@@ -30,29 +60,43 @@ class WindowEngine:
     def sampling_options(self):
         return {}
 
-    def generate(self, request):
-        result, = self.model.generate([request], self.sampling, use_tqdm=False)
-        output, = result.outputs
-        if output.finish_reason != "stop":
-            raise RuntimeError(f"Incomplete generation ({output.finish_reason}). Check token budget.")
-        return output.text
+    def generate_batch(self, requests):
+        results = self.model.generate(requests, self.sampling, use_tqdm=False)
+        if len(results) != len(requests):
+            raise RuntimeError(f"vLLM returned {len(results)} results for {len(requests)} requests")
+        texts = []
+        for result in results:
+            output, = result.outputs
+            if output.finish_reason != "stop":
+                raise RuntimeError(f"Incomplete generation ({output.finish_reason}). Check token budget.")
+            texts.append(output.text)
+        return texts
 
     def stream(self, chunks):
+        for _, update in self.stream_batch([chunks]):
+            yield update
+
+    def stream_batch(self, streams):
+        """Advance each live recording one step per vLLM call, in request order."""
         step = self.cfg["step_ms"] * RATE // 1000
-        buf = np.empty(self.cfg["window_ms"] * RATE // 1000, dtype=np.float32)
-        used = 0
-        history = ""
-        state = {}
-        for x, eof in blocks(chunks, step):
-            if x.size:
-                buf[used:used + x.size] = x
-                used += x.size
-                hypothesis, stable = self.decode(buf[:used], state)
-            if eof or used == buf.size:
-                if used:
-                    history = join_text(history, hypothesis.strip())
-                yield Update(history, history, eof)
-                state, used = {}, 0
-            else:
-                prefix = join_text(history, stable) if stable is not None else (history or None)
-                yield Update(join_text(history, hypothesis), prefix)
+        size = self.cfg["window_ms"] * RATE // 1000
+        active = {i: (blocks(chunks, step), _Window(np.empty(size, np.float32)))
+                  for i, chunks in enumerate(streams)}
+        while active:
+            pending, requests = [], []
+            for i, (packets, window) in list(active.items()):
+                pcm, eof = next(packets)
+                if eof:
+                    del active[i]
+                if not pcm.size:
+                    # An exact step boundary needs a final update but no extra decode.
+                    yield i, window.update(True)
+                    continue
+                requests.append(self.build_request(window.append(pcm), window.state))
+                pending.append((i, window, eof))
+            if not requests:
+                break
+            outputs = self.generate_batch(requests)
+            for (i, window, eof), output in zip(pending, outputs):
+                window.hypothesis, stable = self.read_output(output, window.state)
+                yield i, window.update(eof, stable)

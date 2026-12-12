@@ -20,8 +20,8 @@ def rollback(tokenizer, text, count):
 
 class Engine(WindowEngine):
     def prepare(self, options):
-        if options["tensor_parallel_size"] != 1 or options["max_num_seqs"] != 1:
-            raise ValueError("The vLLM 0.11.1 Qwen3-ASR adapter uses one GPU and one sequence")
+        if options["tensor_parallel_size"] != 1:
+            raise ValueError("The vLLM 0.11.1 Qwen3-ASR adapter uses one GPU")
         if min(self.cfg["unfixed_token_num"], self.cfg["unfixed_chunk_num"]) < 0:
             raise ValueError("Negative Qwen rollback")
         path = Path(options["model"])
@@ -49,13 +49,16 @@ class Engine(WindowEngine):
         return {"stop_token_ids": [vocab["<|im_end|>"], vocab["<|endoftext|>"]],
                 "skip_special_tokens": False}
 
-    def decode(self, waveform, state):
+    def build_request(self, waveform, state):
         step = state.get("step", 0)
         prefix = ""
         if step >= self.cfg["unfixed_chunk_num"]:
             prefix = rollback(self.tokenizer, state.get("raw", ""), self.cfg["unfixed_token_num"])
-        raw = prefix + self.generate({"prompt": self.prompt + prefix,
-                                      "multi_modal_data": {"audio": [waveform]}})
-        state.update(raw=raw, step=step + 1)
+        state.update(prefix=prefix, step=step + 1)
+        return {"prompt": self.prompt + prefix, "multi_modal_data": {"audio": [waveform]}}
+
+    def read_output(self, output, state):
+        raw = state["prefix"] + output
+        state["raw"] = raw
         # The prompt prefix constrains the next decode, but is not a model-issued commit.
         return raw.split("<asr_text>", 1)[-1].strip(), None

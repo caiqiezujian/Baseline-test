@@ -1,5 +1,6 @@
 {
   "model_id": "funasr/paraformer-zh-streaming",
+  "batch_size": 1,
   "model_path": "paraformer-zh-streaming",
   "device": "cuda:0",
   "chunk_size": [0, 10, 5],

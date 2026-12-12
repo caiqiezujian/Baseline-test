@@ -1,5 +1,6 @@
 {
   "model_id": "mistralai/Voxtral-Mini-4B-Realtime-2602",
+  "batch_size": 1,
   "model_path": "Voxtral-Mini-4B-Realtime-2602",
   "device": "cuda:0",
   "dtype": "bfloat16",

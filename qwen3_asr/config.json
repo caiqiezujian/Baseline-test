@@ -1,5 +1,6 @@
 {
   "model_id": "Qwen/Qwen3-ASR-1.7B",
+  "batch_size": 1,
   "model_path": "Qwen3-ASR-1.7B",
   "language": "English",
   "context": "",

@@ -1,5 +1,6 @@
 {
   "model_id": "openai/whisper-large-v3",
+  "batch_size": 1,
   "model_path": "whisper-large-v3",
   "language": "en",
   "step_ms": 1000,
